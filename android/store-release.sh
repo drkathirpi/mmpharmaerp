@@ -21,7 +21,8 @@ N=$(cat "$T/n"); OUT="$HOME_DIR/out/MMPharma-1.$N"
 [ -e "$OUT.apk" ] && { echo "1.$N is already here"; exit 0; }
 curl -fsSL "$(cat "$T/url")" -o "$T/in.apk"
 [ "$(sha256sum "$T/in.apk" | cut -d' ' -f1)" = "$(cat "$T/sha")" ] || { echo "download does not match GitHub's checksum"; exit 1; }
-"$SDK/build-tools/34.0.0/aapt2" dump badging "$T/in.apk" | grep -q "^package: name='$ID' versionCode='$N'" || { echo "not the app or version expected"; exit 1; }
+INFO=$("$SDK/build-tools/34.0.0/aapt2" dump badging "$T/in.apk")
+case "$INFO" in "package: name='$ID' versionCode='$N' "*) ;; *) echo "not the app or version expected: ${INFO%%$'\n'*}"; exit 1;; esac
 if [ ! -e "$KEYS/mmpharma-release.jks" ]; then   # first run only
   mkdir -p "$KEYS"; head -c 24 /dev/urandom | base64 | tr -d '/+=\n' > "$KEYS/mmpharma-release.pass"
   docker run --rm --network none -v "$KEYS:/k" "$IMAGE" sh -c 'export PATH=$JAVA_HOME/bin:$PATH; keytool -genkeypair -keystore /k/mmpharma-release.jks -storetype PKCS12 -alias mmpharma -keyalg RSA -keysize 4096 -validity 20000 -storepass:file /k/mmpharma-release.pass -dname "CN=MM Pharma" 2>/dev/null'

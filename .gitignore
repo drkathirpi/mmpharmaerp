@@ -6,3 +6,5 @@ migration/out/
 out/
 .env
 __pycache__/
+*.keystore
+*.jks

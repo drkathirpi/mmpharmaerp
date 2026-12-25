@@ -1,7 +1,7 @@
 # MM Pharma: Marg features in ERPNext and the app
 
 Site: https://erp.drkathiravan.uk  (ERPNext desk)
-App: "MM Pharma ERP" (release app-v6 or later)
+App: "MM Pharma ERP" (install and update it from your store app, Dr. Kathiravan's apps)
 
 In the desk, press **Ctrl+K** (Cmd+K on Mac) to search for any page by name, for example "Sales Invoice List".
 In the app, almost everything is under the **More** tab. The first four shortcut buttons on **Home** are New bill, Receipt, Purchase bill and Find a bill. You can change them in More → Shortcuts.
@@ -17,7 +17,8 @@ Status note: the app screens were built and released but are new. Test each once
 - **ERPNext:** Sales Invoice → New. Tick Update Stock, add items with batch numbers, choose the tax template (Output GST In-state or Out-state), Save, then Submit.
 
 ### 2. Bill modification
-- **App:** More → Sales bills (or the party page) → open the bill → Edit bill. Change the lines and tap Save changes. A posted bill is cancelled and a corrected bill is created from it, so the bill number changes (it gets a -1 suffix). If saving fails after the cancel, fix the problem and save again.
+- **App:** More → Sales bills (or the party page) → open the bill → Edit bill. Change the lines and tap Save changes. For a posted bill the corrected bill is saved first, then the old one is cancelled, so the correction gets a new bill number. If something stops it midway, the corrected bill is kept as a draft: tap Save changes again, or open the draft from Sales bills and post it.
+- If the internet drops while saving, tap Save again on the same screen. The app checks with the server first, so the entry is not made twice.
 - Bills brought from Marg as opening balances cannot be edited.
 - **ERPNext:** open the invoice. A draft can be edited and saved. A submitted bill needs Cancel, then Amend, then Submit.
 

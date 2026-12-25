@@ -59,14 +59,14 @@ async function api(path, o = {}) {
   if (o.body !== undefined) { h['Content-Type'] = 'application/json'; body = JSON.stringify(o.body); }
   let r;
   try { r = await fetch(S.url + path, { method: o.method || (body ? 'POST' : 'GET'), headers: h, body, credentials: 'include' }); }
-  catch (e) { throw Object.assign(new Error('Check your internet connection and try again.'), { title: 'Cannot reach the server' }); }
+  catch (e) { throw Object.assign(new Error('Check your internet connection and try again.'), { title: 'Cannot reach the server', net: true }); }
   let j = {};
   try { j = await r.json(); } catch (e) { /* empty body */ }
   if (r.status === 401 || (r.status === 403 && !o.noauthcheck && !(await alive()))) throw Object.assign(new Error('Sign in again to continue.'), { auth: true, title: 'Session ended' });
   if (!r.ok) {
     let m = j.exception || j._error_message || r.statusText;
     try { m = JSON.parse(JSON.parse(j._server_messages)[0]).message || m; } catch (e) { /* keep */ }
-    throw new Error(String(m).replace(/<[^>]+>/g, '').slice(0, 300));
+    throw Object.assign(new Error(String(m).replace(/<[^>]+>/g, '').slice(0, 300)), { status: r.status });
   }
   return j.message !== undefined ? j.message : j.data !== undefined ? j.data : j;
 }

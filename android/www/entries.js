@@ -79,6 +79,34 @@ async function saveDoc(doc, action) {
   return (r.docs || [])[0] || r;
 }
 
+/* ---------- never save the same entry twice ----------
+   Every new entry carries its own reference (app_ref), which the server keeps unique. If the connection drops before the
+   answer arrives, the app asks the server whether the entry is already there instead of making a second one. */
+const newRef = () => { const b = crypto.getRandomValues(new Uint8Array(16)); return [...b].map(x => x.toString(16).padStart(2, '0')).join(''); };
+const stampOf = d => ({ name: d.name, creation: d.creation, modified: d.modified, owner: d.owner });
+async function findByRef(dt, ref) { const r = await list(dt, { fields: ['name', 'docstatus'], filters: [['app_ref', '=', ref]], limit_page_length: 1 }); return r[0] ? getDoc(dt, r[0].name) : null; }
+async function saveOnce(doc, action, slot) {
+  const dt = doc.doctype, post = action === 'Submit';
+  slot.ref = slot.ref || newRef();
+  if (slot.unsure) { // the last try had no clear answer
+    const old = doc.name ? await getDoc(dt, doc.name) : await findByRef(dt, slot.ref);
+    if (old && old.docstatus === 1) { slot.unsure = false; return Object.assign(old, { already: true }); }
+    if (old) doc = { ...doc, ...stampOf(old) };
+  }
+  slot.unsure = true;
+  try { const r = await saveDoc({ ...doc, app_ref: slot.ref }, action); slot.unsure = false; return r; }
+  catch (e) {
+    const clash = /app_ref|duplicate entry|must be unique/i.test(e.message);
+    if (e.status && e.status < 500 && !clash) { slot.unsure = false; throw e; } // the server refused it, nothing was saved
+    let got = null;
+    try { got = await findByRef(dt, slot.ref); }
+    catch (x) { throw Object.assign(new Error('No answer from the server, so this may or may not be saved. When the internet is back, tap Save again: it will not be entered twice.'), { net: true }); }
+    if (got && (post ? got.docstatus === 1 : !doc.name)) { slot.unsure = false; return got; }
+    throw e;
+  }
+}
+const savedNote = (r, t) => r.already ? r.name + ' was already saved by your earlier try. Check it before making changes.' : r.name + t;
+
 /* ---------- bill and purchase editors ---------- */
 let ED = null;
 const edNew = (kind, ret) => ({ kind, ret: !!ret, party: null, items: [], tax: 'in', date: today(), billNo: '', billDate: today(), days: kind === 'sales' ? 15 : 30, wh: WH(), edit: null, against: null, cancelled: false });
@@ -99,21 +127,28 @@ async function buildDoc() {
   }
   const due = addDays(E.kind === 'sales' ? E.date : E.billDate, E.days);
   const doc = { doctype: dt, company: S.company, posting_date: E.date, set_posting_time: 1, update_stock: 1, set_warehouse: E.wh, is_return: E.ret ? 1 : 0, return_against: E.against || undefined, taxes_and_charges: tmpl, taxes, items, due_date: E.ret ? E.date : due, ...(sales ? { customer: E.party.name } : { supplier: E.party.name, bill_no: E.billNo, bill_date: E.billDate }) };
-  if (E.amend) doc.amended_from = E.amend;
   if (E.edit && E.editStatus === 0) { doc.name = E.edit; doc.creation = E.editCreation; doc.modified = E.editModified; doc.owner = E.editOwner; }
   return doc;
 }
 
 async function edSave(post) {
   const E = ED, sales = E.kind === 'sales', dt = sales ? 'Sales Invoice' : 'Purchase Invoice';
-  const doc = await buildDoc();
-  if (E.edit && E.editStatus === 1 && !E.cancelled) {
-    await call('frappe.client.cancel', { doctype: dt, name: E.edit });
-    E.cancelled = true; E.amend = E.edit;
-    doc.amended_from = E.edit;
+  const doc = await buildDoc(); E.slot = E.slot || {};
+  if (!(E.edit && E.editStatus === 1)) return saveOnce(doc, post ? 'Submit' : 'Save', E.slot);
+  /* Correcting a posted bill: put the corrected bill on the server first, only then cancel the old one, then post. */
+  if (E.draft) { const d = await getDoc(dt, E.draft); if (d.docstatus === 1) return d; Object.assign(doc, stampOf(d)); }
+  E.draft = (await saveOnce(doc, 'Save', E.slot)).name;
+  const old = await getDoc(dt, E.edit);
+  if (old.docstatus === 1) {
+    try { await call('frappe.client.cancel', { doctype: dt, name: E.edit }); }
+    catch (e) {
+      if (e.status && e.status < 500) { try { await call('frappe.client.delete', { doctype: dt, name: E.draft }); E.draft = null; E.slot = {}; } catch (x) { /* the draft stays, harmless */ } }
+      throw e;
+    }
   }
-  const r = await saveDoc(doc, post ? 'Submit' : 'Save');
-  return r;
+  E.cancelled = true;
+  const d = await getDoc(dt, E.draft);
+  return saveDoc({ ...d, amended_from: E.edit }, 'Submit');
 }
 
 function edScreen() {
@@ -125,8 +160,8 @@ function edScreen() {
   ${!sales && E.ret ? `<div class="seg" id="wh"><button data-w="${WH()}" class="${E.wh === WH() ? 'on' : ''}">From Stores</button><button data-w="${EXPWH()}" class="${E.wh === EXPWH() ? 'on' : ''}">From Expired stock</button></div>` : ''}
   <section class="sec"><h2>Items<button class="link" id="ai">+ Add item</button></h2>${E.items.map((l, n) => `<div class="row tap" data-e="${n}"><div class="grow"><div class="t1">${esc(l.item_name)}</div><div class="t2">${num(l.qty)}${l.free ? ' + ' + num(l.free) + ' free' : ''} × ${inr(l.rate)}${l.disc ? ' · ' + num(l.disc) + '% off' : ''} · ${esc(l.batch_no)}${l.expiry ? ' · exp ' + monthTxt(l.expiry) : ''}</div></div><b>${inr0(lineAmt(l))}</b><button class="ib" data-d="${n}" aria-label="Remove ${esc(l.item_name)}">${ic('x', 18)}</button></div>`).join('') || empty('No items yet', 'Tap Add item to start.')}
   ${E.items.length ? `<div class="ld sum"><span>Total before GST</span><i></i><b>${inr0(tot)}</b></div><div style="height:8px"></div>` : ''}</section>
-  <div class="acts"><button class="btn out" id="sd" ${ok ? '' : 'disabled'}>Save draft</button><button class="btn" id="sp" ${ok ? '' : 'disabled'}>${E.ret ? 'Save return' : E.edit ? 'Save changes' : sales ? 'Save bill' : 'Save purchase'}</button></div>
-  <div class="pad t2">${E.ret ? 'Quantities are returned to stock' + (sales ? '' : ' or sent back to the supplier') + '. GST is reversed automatically.' : 'GST is added from each item\'s rate when the bill is saved.'}${E.edit && E.editStatus === 1 ? ' The old bill is cancelled and a corrected bill is made in its place.' : ''}</div>`;
+  <div class="acts">${E.edit && E.editStatus === 1 ? '' : `<button class="btn out" id="sd" ${ok ? '' : 'disabled'}>Save draft</button>`}<button class="btn" id="sp" ${ok ? '' : 'disabled'}>${E.ret ? 'Save return' : E.edit ? 'Save changes' : sales ? 'Save bill' : 'Save purchase'}</button></div>
+  <div class="pad t2">${E.ret ? 'Quantities are returned to stock' + (sales ? '' : ' or sent back to the supplier') + '. GST is reversed automatically.' : 'GST is added from each item\'s rate when the bill is saved.'}${E.edit && E.editStatus === 1 ? ' The corrected bill is saved first, then the old one is cancelled.' : ''}</div>`;
   $('#pc').onclick = () => pickParty(sales ? 'Customer' : 'Supplier', (c, n) => { E.party = { name: c, title: n || c }; edScreen(); });
   const sync = () => { E.date = val('dt') || E.date; E.days = numv('dy'); if (sales) { } else { E.billDate = val('bd') || E.billDate; E.billNo = val('bn'); } };
   ['dt', 'dy', 'bd', 'bn'].forEach(i => { if ($('#' + i)) $('#' + i).onchange = sync; });
@@ -137,13 +172,13 @@ function edScreen() {
   $$('[data-d]').forEach(b => b.onclick = () => { sync(); E.items.splice(b.dataset.d, 1); edScreen(); });
   const go1 = async post => {
     sync(); if (!E.party) return toast('Choose the ' + who); if (!E.items.length) return toast('Add at least one item'); if (!sales && !E.billNo) return toast('Enter the supplier bill number');
-    $('#sd').disabled = $('#sp').disabled = true;
+    const lock = v => ['#sd', '#sp'].forEach(i => { if ($(i)) $(i).disabled = v; }); lock(true);
     try {
-      const r = await edSave(post); toast(r.name + (post ? ' saved' : ' saved as draft'), 4000); memo.clear(); ED = null;
+      const r = await edSave(post); toast(savedNote(r, post ? ' saved' : ' saved as draft'), r.already ? 9000 : 4000); memo.clear(); ED = null;
       go((sales ? '/inv/' : '/pinv/') + encodeURIComponent(r.name));
-    } catch (e) { toast(e.message, 9000); $('#sd').disabled = $('#sp').disabled = false; if (E.cancelled) toast('The old bill was cancelled. Fix the problem and save again to finish the correction.', 12000); }
+    } catch (e) { toast(e.message, 9000); lock(false); if (E.cancelled) toast(`${e.message} The old bill is cancelled and the corrected one is kept as draft ${E.draft}. Tap Save changes again to post it.`, 15000); }
   };
-  $('#sd').onclick = () => go1(false); $('#sp').onclick = () => go1(true);
+  if ($('#sd')) $('#sd').onclick = () => go1(false); $('#sp').onclick = () => go1(true);
 }
 
 function edItem() {
@@ -302,6 +337,7 @@ function wireBill(d) {
 on(/^\/ret\/(si|pi)\/(.+)$/, async (k, name) => {
   const sales = k === 'si', dt = sales ? 'Sales Invoice' : 'Purchase Invoice';
   const doc = await method(`erpnext.accounts.doctype.${sales ? 'sales' : 'purchase'}_invoice.${sales ? 'sales_invoice' : 'purchase_invoice'}.make_${sales ? 'sales' : 'purchase'}_return`, { source_name: name });
+  const slot = {};
   const rows = doc.items.map((i, n) => ({ ...i, max: Math.abs(i.qty), qtyIn: 0 }));
   const draw = () => {
     const tot = rows.reduce((a, r) => a + r.qtyIn * (r.rate || 0), 0);
@@ -317,7 +353,7 @@ on(/^\/ret\/(si|pi)\/(.+)$/, async (k, name) => {
       $('#sv').disabled = true;
       try {
         const d = { ...doc, items: keep.map(r => { const { max, qtyIn, ...x } = r; return { ...x, qty: -qtyIn, stock_qty: -qtyIn * (x.conversion_factor || 1), amount: -qtyIn * x.rate }; }) };
-        const r = await saveDoc(d, 'Submit'); toast(r.name + ' return saved', 4500); memo.clear(); go((sales ? '/inv/' : '/pinv/') + encodeURIComponent(r.name));
+        const r = await saveOnce(d, 'Submit', slot); toast(savedNote(r, ' return saved'), 4500); memo.clear(); go((sales ? '/inv/' : '/pinv/') + encodeURIComponent(r.name));
       } catch (e) { toast(e.message, 9000); $('#sv').disabled = false; }
     };
   };
@@ -340,7 +376,7 @@ async function paySheet(type, party, inv) {
       <div id="bls">${inv.map((i, k) => `<div class="row"><label style="display:flex;align-items:center;gap:10px;flex:1"><input type="checkbox" class="bc" data-k="${k}" style="width:20px;height:20px"><div class="grow"><div class="t1">${esc(i.name)}</div><div class="t2">${fmtDate(i.posting_date || i.due_date)} · pending ${inr(i.outstanding_amount)}</div></div></label><input class="ba" type="number" inputmode="decimal" min="0" data-k="${k}" placeholder="0" aria-label="Amount against ${esc(i.name)}" style="width:90px;text-align:right;padding:6px;border:1px solid var(--line,#ccc);border-radius:8px;background:transparent;color:inherit"></div>`).join('')}</div>` : ''}
       <div class="pad t2" id="al"></div><div class="acts"><button class="btn" id="sv">${sales ? 'Save receipt' : 'Save payment'}</button></div>`, root => {
       // you choose the bills; nothing is put against a bill unless you tick it
-      const put = inv.map(() => 0);
+      const put = inv.map(() => 0), slot = {};
       const amtNow = () => parseFloat($('#am', root).value) || 0;
       const used = skip => put.reduce((s, x, k) => s + (k === skip ? 0 : x), 0);
       const alloc = () => { const a = []; inv.forEach((i, k) => { if (put[k] > 0) a.push({ reference_doctype: dt, reference_name: i.name, allocated_amount: +put[k].toFixed(2) }); }); return { a, extra: amtNow() - used() }; };
@@ -360,8 +396,8 @@ async function paySheet(type, party, inv) {
         try {
           const mode = $('#md', root).value, pd = $('#pd', root).value || today();
           const [pa, bank] = await Promise.all([method('erpnext.accounts.party.get_party_account', { party_type: type, party, company: S.company }), method('erpnext.accounts.doctype.sales_invoice.sales_invoice.get_bank_cash_account', { mode_of_payment: mode, company: S.company })]);
-          const r = await saveDoc({ doctype: 'Payment Entry', payment_type: sales ? 'Receive' : 'Pay', company: S.company, posting_date: pd, party_type: type, party, mode_of_payment: mode, paid_from: sales ? pa : bank.account, paid_to: sales ? bank.account : pa, paid_from_account_currency: 'INR', paid_to_account_currency: 'INR', paid_amount: amt, received_amount: amt, source_exchange_rate: 1, target_exchange_rate: 1, reference_no: $('#rf', root).value.trim() || undefined, reference_date: pd, references: alloc().a }, 'Submit');
-          hideSheet(); history.back(); memo.clear(); setTimeout(() => receiptSheet(r, party, amt, type), 120);
+          const r = await saveOnce({ doctype: 'Payment Entry', payment_type: sales ? 'Receive' : 'Pay', company: S.company, posting_date: pd, party_type: type, party, mode_of_payment: mode, paid_from: sales ? pa : bank.account, paid_to: sales ? bank.account : pa, paid_from_account_currency: 'INR', paid_to_account_currency: 'INR', paid_amount: amt, received_amount: amt, source_exchange_rate: 1, target_exchange_rate: 1, reference_no: $('#rf', root).value.trim() || undefined, reference_date: pd, references: alloc().a }, 'Submit', slot);
+          hideSheet(); history.back(); memo.clear(); setTimeout(() => { receiptSheet(r, party, r.paid_amount || amt, type); if (r.already) toast(savedNote(r, ''), 9000); }, 120);
         } catch (e) { toast(e.message, 8000); $('#sv', root).disabled = false; }
       };
     });
@@ -397,7 +433,7 @@ on(/^\/adjust$/, async () => {
         const co = (await list('Company', { fields: ['stock_adjustment_account', 'cost_center'], limit_page_length: 1 }))[0];
         const doc = { doctype: 'Stock Entry', stock_entry_type: ADJ.add ? 'Material Receipt' : 'Material Issue', purpose: ADJ.add ? 'Material Receipt' : 'Material Issue', company: S.company, posting_date: today(), set_posting_time: 1, remarks: ADJ.reason, [ADJ.add ? 'to_warehouse' : 'from_warehouse']: ADJ.wh || WH(),
           items: ADJ.items.map(l => ({ item_code: l.item_code, qty: l.qty, uom: l.uom, stock_uom: l.uom, conversion_factor: 1, transfer_qty: l.qty, [ADJ.add ? 't_warehouse' : 's_warehouse']: l.wh || WH(), batch_no: l.batch_no, use_serial_batch_fields: 1, basic_rate: ADJ.add ? l.rate : undefined, allow_zero_valuation_rate: ADJ.add && !l.rate ? 1 : 0, expense_account: co.stock_adjustment_account, cost_center: co.cost_center })) };
-        const r = await saveDoc(doc, 'Submit'); toast(r.name + ' posted', 4000); memo.clear(); ADJ = null; go('/more');
+        const r = await saveOnce(doc, 'Submit', ADJ.slot = ADJ.slot || {}); toast(savedNote(r, ' posted'), 4000); memo.clear(); ADJ = null; go('/more');
       } catch (e) { toast(e.message, 9000); $('#sv').disabled = false; }
     };
   };
